@@ -49,8 +49,15 @@ FLARE_K_MIN, FLARE_K_MAX = -1.6, 1.0
 FLARE_CORRIDOR_HALF_WIDTH_DEG = 3.0
 FLARE_MAX_SEP_DEG = 15.0                      # ghosts seen with the sun 2 and 12 deg outside the field; nothing at 26+
 
-_STATE = {}              # station.id -> precomputed grid (or None if unavailable)
-_CACHE = {}              # (station, 30 s bucket, radius, shape) -> (excl, info)
+_STATE = {}              # station.id -> (platepar path, stamp, t_checked, grid or None, read ok)
+_CACHE = {}              # (station, platepar stamp, 30 s bucket, radius, shape) -> (excl, info)
+# The grid is rebuilt when the platepar FILE changes (path, mtime or size): RMS
+# refits it, and a camera can be re-aimed or its station ID moved to another
+# camera under a running podcontrol (2026-11-21: US05A1 and US05C1 swapped
+# places and the app kept the sun zones of the old pointings for six days).
+# A platepar that fails to read (caught mid-write) or disappears keeps the
+# previous grid and is retried after RETRY_S.
+RETRY_S = 30.0
 # Entries hold full-res maps (a few MB each). Evict the OLDEST when full, never
 # clear everything: the tiles keep 6 live keys (one per station) and the sky
 # view up to 6 more (its frame set sits in another 30 s bucket), and a cache
@@ -63,14 +70,26 @@ def _utc(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).replace(tzinfo=None)
 
 
+def _pp_stamp(path):
+    try:
+        s = os.stat(path)
+        return (s.st_mtime_ns, s.st_size)
+    except OSError:
+        return None
+
+
 def _load(station):
-    """Precompute the alt/az of a pixel grid from the station platepar."""
+    """Precompute the alt/az of a pixel grid from the station platepar; rebuilt
+    when the platepar file changes."""
     sid = station.id
-    if sid in _STATE:
-        return _STATE[sid]
-    st = None
     pp_path = getattr(station, "platepar_path", "") or ""
-    if pp_path and os.path.isfile(pp_path):
+    stamp = _pp_stamp(pp_path) if pp_path else None
+    hit = _STATE.get(sid)
+    if hit and hit[0] == pp_path and hit[1] == stamp and (
+            hit[4] or stamp is None or time.time() - hit[2] < RETRY_S):
+        return hit[3]
+    st = None
+    if stamp is not None:
         try:
             import ephem
             from RMS.Formats.Platepar import Platepar
@@ -91,12 +110,21 @@ def _load(station):
             obs.lat, obs.lon, obs.elevation = str(pp.lat), str(pp.lon), float(pp.elev)
             obs.pressure = 0                    # unrefracted, like the platepar alt/az
             st = {"alt": np.radians(alt).reshape(gh, gw), "az": np.radians(az).reshape(gh, gw),
-                  "shape": (h, w), "pp": pp, "obs": obs}
+                  "shape": (h, w), "pp": pp, "obs": obs, "stamp": stamp}
+            _WARNED.discard(sid)
+            if hit and hit[3]:
+                print("sunmask: %s platepar changed, reloaded (az %.1f alt %.1f)"
+                      % (sid, float(pp.az_centre), float(pp.alt_centre)))
         except Exception as e:
             if sid not in _WARNED:
                 _WARNED.add(sid)
-                print("sunmask: %s disabled (%s)" % (sid, e))
-    _STATE[sid] = st
+                print("sunmask: %s platepar unreadable (%s)%s" % (
+                    sid, e, ", keeping the previous one" if hit and hit[3] else ", disabled"))
+    ok = st is not None
+    if not ok and hit and hit[0] == pp_path:
+        st = hit[3]         # unreadable or gone: keep the grid we had; an unreadable
+                            # file is retried after RETRY_S, or at once when it changes
+    _STATE[sid] = (pp_path, stamp, time.time(), st, ok)
     return st
 
 
@@ -244,7 +272,7 @@ def exclusion(station, t=None, radius_deg=DEFAULT_RADIUS_DEG, shape=None,
     if not st:
         return None, None
     t = time.time() if t is None else t
-    key = (station.id, int(t // 30), round(float(radius_deg), 2),
+    key = (station.id, st["stamp"], int(t // 30), round(float(radius_deg), 2),
            round(float(flare_half_width_deg), 2), round(float(moon_radius_deg), 2), shape)
     hit = _CACHE.get(key)
     if hit:
