@@ -79,9 +79,21 @@ DIR_SCAN_TTL = 4.0
 _EXT_TUPLE = tuple(e.lstrip("*") for e in FRAME_EXTS)
 
 
-def _newest_subdirs(d, n):
+# RMS's own directory names. Only these are followed: anything else found in a
+# FramesFiles tree is not capture's (on 2026-12-07 a timelapse archive expanded
+# in USL00K's FramesFiles left a directory that sorted after "2026", the scan
+# followed it, and the camera went without frame metering for the afternoon).
+_YEAR_RE = re.compile(r"\d{4}$")
+_DAY_RE = re.compile(r"\d{8}-\d{3}$")
+_HOUR_RE = re.compile(r"\d{8}-\d{3}_\d{2}$")
+
+
+def _newest_subdirs(d, n, name_re=None):
+    """The last n subdirectories of d by name; with name_re, of those whose
+    name matches it in full."""
     try:
-        subs = sorted(e.name for e in os.scandir(d) if e.is_dir())
+        subs = sorted(e.name for e in os.scandir(d)
+                      if e.is_dir() and (name_re is None or name_re.match(e.name)))
     except OSError:
         return []
     return [os.path.join(d, x) for x in subs[-n:]]
@@ -99,9 +111,9 @@ def scan_station(station, ttl=DIR_SCAN_TTL):
     root = station.frames_dir
     if root and os.path.isdir(root):
         hourdirs = []
-        for y in _newest_subdirs(root, 1):
-            for d in _newest_subdirs(y, 2):
-                hourdirs += _newest_subdirs(d, 2)
+        for y in _newest_subdirs(root, 1, _YEAR_RE):
+            for d in _newest_subdirs(y, 2, _DAY_RE):
+                hourdirs += _newest_subdirs(d, 2, _HOUR_RE)
         hourdirs = hourdirs[-2:]
         if not hourdirs:                    # legacy / flat layout
             hourdirs = [root]
