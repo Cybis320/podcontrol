@@ -67,6 +67,25 @@ Three things corrupt a step's noise figure, and such steps are not eligible:
     picked exactly that: flat within ~5% from 22x down to 8x on every camera,
     then 20-40% "better" at the one or two lowest steps, each passing the old
     measured-sigma guard at 3.0-3.3 sigma.
+THE SWEEP'S BLACK (2026-12-07). The black clip is in the camera: the picture is
+clipped at zero before `noise_stats` reads it, so a sky near black cannot be
+measured at the production black level at all. On a dark site (USL00K-Q, sky
+1.0-2.1 e-/px/frame against the 10-18 e- these rules were tuned on) the sky sat
+at 1.6-2.3 sigma at EVERY gain from 8x up: all of them were refused, each camera
+was left with its one or two lowest steps, and 4.00x was proposed. So the sweep
+lowers the ISP black level on every camera that takes `blacklevel` (_sweep_lift):
+by what puts the top gain's sky LIFT_SIGMA above zero, measured there first,
+nothing when the sky is already clear. An additive offset changes neither noise
+nor response. A lifted step's clip guard is judged on the level it was MEASURED
+at; what the night frames themselves would carry (quantization, the ISP gain
+recommendation) stays on the production level, mean_lin_raw.
+
+A CAMERA NEEDS A COMPARISON (measurable). The excess noise of a gain is counted
+from the best eligible step, so a camera with one eligible step scores 0.00 e-
+on it by construction, and one whose top gains are all refused compares its low
+gains with each other. Such a camera is not valid: at least MIN_ELIGIBLE steps,
+and one of the two highest gains among them.
+
 A step is also not eligible when its gain or exposure was not applied, or when
 its two night-exposure reads differ by more than STEP_DRIFT; such a step is
 measured again (STEP_RETRIES) rather than lost -- a lost best step pushes that
@@ -114,6 +133,9 @@ STEPS = [22924, 16384, 11585, 8192, 5793, 4096]            # x1024, 3 dB apart; 
 EXP_STEP = 0.7                                             # response = mean's change from this x exposure
 STEP_DRIFT = 0.03                                          # a step's two night-exposure reads must agree
 BLACK_SIGMA = 2.5                                          # sky this many sigma above black (clip guard)
+LIFT_SIGMA = 4.0                                           # the sweep's black is lowered to put the top gain's sky here
+LIFT_MAX = 20                                              # ... by at most this many black-level counts
+MIN_ELIGIBLE = 2                                           # steps a camera needs before its gains can be compared
 STEP_RETRIES = 2                                           # re-measure a step whose sky moved, this many times
 DRIFT_MAX = 0.05                                           # sky flux change over the sweep (response-based)
 DIP = 0.10                                                 # nef this far below the steps above = artifact
@@ -210,8 +232,9 @@ def _measure(ip, again, ispd, exp_us, frames, settle_s, platform=None, prod_ispd
         send_live(ip, "manual -a %d -i %d -e %d" % (again, ispd, exp_us))
         time.sleep(settle_s)
     r["gain_ok"] = _gain_applied(r, again, ispd, exp_us)
-    if ip in _blc_drop and "mean_lin_raw" in r:          # the output level at the PRODUCTION black
-        r["mean_lin_raw"] -= OB_BLC_DROP * (r.get("ispdgain") or ispd) / 1024.0
+    if ip in _blc_drop:                                  # the output level at the PRODUCTION black
+        r["lift"] = _blc_drop[ip][2] * (r.get("ispdgain") or ispd) / 1024.0
+        r["mean_lin_raw"] = r.get("mean_lin_raw", r["mean_lin"]) - r["lift"]
     g = (r.get("again") or again) / 1024.0 * (r.get("ispdgain") or ispd) / 1024.0
     r["again_set"] = again
     r["ispd_set"] = ispd
@@ -219,12 +242,12 @@ def _measure(ip, again, ispd, exp_us, frames, settle_s, platform=None, prod_ispd
     # the same step at the PRODUCTION ISP gain: background and noise scale with the ISP gain
     k = prod_ispd / float(r.get("ispdgain") or ispd)
     r["prod_bg"], r["prod_std"] = r.get("mean_lin_raw", r["mean_lin"]) * k, r["std_lin"] * k
-    r["prod_std_code"] = r["prod_std"] / prod_code_width(r["prod_bg"], platform)
+    r["prod_std_code"] = r["prod_std"] / prod_code_width(max(r["prod_bg"], 0.0), platform)
     r["total_gain"] = g
     r["nef"] = r["std_lin"] / g                # noise-equivalent flux: lower = more sensitive
     r["sky"] = r["mean_lin"] / g               # sky brightness in gain-free units
     lpc = r.get("lin_per_code") if r.get("decode") == "table" else None
-    r["std_code"] = r["std_lin"] / (lpc if lpc else code_step(r.get("mean_lin_raw", r["mean_lin"])))
+    r["std_code"] = r["std_lin"] / (lpc if lpc else code_step(clip_level(r)))
     r["eligible"], r["why"] = eligible(r)
     return r
 
@@ -261,7 +284,7 @@ OB_STEP_MIN = 1.0       # replay of 240 camera-runs: 0.6 fired on OB-only wander
 # even the median read half-stepped, the correction made the 40 ms reads agree (5.8% -> 1.4%), no
 # retry ran, and the bad bracket gave an 8% 'sky changed' refusal; re-measuring is robust.
 OB_MODE = "detect"
-_blc_drop = {}                  # ip -> (production black level, its OpType) while lowered
+_blc_drop = {}                  # ip -> (production black level, its OpType, counts lowered) while lowered
 
 
 def _black_settle(ip, tag, min_s=BLACK_SETTLE_MIN_S, max_s=BLACK_SETTLE_MAX_S, frames=5):
@@ -368,8 +391,8 @@ def _measure_step(ip, again, ispd, exp_us, frames, settle_s, platform=None, tag=
     r["sky"] = mh / r["total_gain"]                # gain-free sky, for the sweep's drift check
     lpc = r.get("lin_per_code") if r.get("decode") == "table" else None
     r["std_code"] = r["std_lin"] / (lpc if lpc else code_step(mh))
-    r["prod_bg"], r["prod_std"] = mh, r["std_lin"]
-    r["prod_std_code"] = r["prod_std"] / prod_code_width(mh, platform)
+    r["prod_bg"], r["prod_std"] = r.get("mean_lin_raw", mh), r["std_lin"]     # as the night frames carry it
+    r["prod_std_code"] = r["prod_std"] / prod_code_width(max(r["prod_bg"], 0.0), platform)
     if ob_gate:
         r["ob_gate"] = ob_gate
         if ob_gate["stepped"] and OB_MODE == "detect":
@@ -485,6 +508,13 @@ def recommend_ispd(row, floor, platform, min_std_code=None, cap=ISPD_REC_MAX, av
 MIN_STD_CODE = 1.5         # noise below this many output codes is under-read (see the docstring)
 
 
+def clip_level(r):
+    """The output level the black clip acts on in this step's reads: the measured one when the
+    sweep lowered the black (the clip guard asks whether THIS noise figure is whole), else the
+    raw level."""
+    return r["mean_lin"] if r.get("lift") else r.get("mean_lin_raw", r["mean_lin"])
+
+
 def eligible(r, min_std_code=MIN_STD_CODE, min_sigma=BLACK_SIGMA):
     """Is this step's noise figure trustworthy? (ok, reason)"""
     if r.get("gain_ok") is False:
@@ -505,7 +535,7 @@ def eligible(r, min_std_code=MIN_STD_CODE, min_sigma=BLACK_SIGMA):
         # measured fine at the boosted level, but at night settings this gain's frames would
         # carry under 1.5 codes of noise: the 8-bit output itself would cost sensitivity
         return False, "night frames quantized (noise %.2f code)" % r["prod_std_code"]
-    out_level = r.get("mean_lin_raw", r["mean_lin"])        # the clip is in the output, raw level
+    out_level = clip_level(r)                               # the clip is in the output
     if out_level < min_sigma * r["std_lin"]:
         return False, "black clip (sky %.1f sigma)" % (out_level / max(r["std_lin"], 1e-9))
     return True, ""
@@ -523,7 +553,7 @@ def screen(rows, min_sigma=BLACK_SIGMA, dip=DIP):
         if above:
             ref = sum(above) / len(above)
             sigma = ref * (r.get("resp") or r["total_gain"])
-            out_level = r.get("mean_lin_raw", r["mean_lin"])
+            out_level = clip_level(r)
             if out_level < min_sigma * sigma:
                 r["eligible"], r["why"] = False, "black clip (sky %.1f predicted sigma)" % (out_level / sigma)
                 continue
@@ -532,6 +562,67 @@ def screen(rows, min_sigma=BLACK_SIGMA, dip=DIP):
                 continue
         above.append(r["nef"])
     return rows
+
+
+def measurable(rows):
+    """Can this camera's gains be compared? (ok, reason). The excess noise of a gain is counted
+    from the best eligible step, where the camera is taken to be sky-limited: that needs at
+    least MIN_ELIGIBLE eligible steps, one of them among the two highest gains swept (see the
+    module docstring)."""
+    el = sorted((r["again_set"] for r in rows if r.get("eligible", True)), reverse=True)
+    if not el:
+        why = "no step with a trustworthy noise figure"
+    elif len(el) < MIN_ELIGIBLE:
+        why = "only %.2fx has a trustworthy noise figure: nothing to compare it with" % (el[0] / 1024.0)
+    elif el[0] not in sorted({r["again_set"] for r in rows}, reverse=True)[:2]:
+        why = "no trustworthy noise figure at the top gains: %.2fx and below have nothing to be compared with" % (
+            el[0] / 1024.0)
+    else:
+        return True, ""
+    lost = [r for r in rows if not r.get("eligible", True)]
+    if lost and sum(1 for r in lost if (r.get("why") or "").startswith("black clip")) * 2 > len(lost):
+        why = "sky too close to black to measure: " + why
+    return False, why
+
+
+def lift_counts(mean_lin, std_lin, ispd, base, sigma=LIFT_SIGMA, cap=LIFT_MAX):
+    """Black-level counts to lower for the sweep so that a sky read at (mean_lin, std_lin) at the
+    top gain sits `sigma` above zero. The noise read near black is itself clipped low (a few
+    percent at 2 sigma): 10% is added. 0 when the sky is already clear."""
+    need = sigma * 1.1 * std_lin - mean_lin
+    if need <= 0:
+        return 0
+    return int(max(0, min(math.ceil(need / (ispd / 1024.0)), cap, base - 1)))
+
+
+def _sweep_lift(station, ip, base, mode, top, ispd, exp_us, frames, settle_s, plat):
+    """Lower the ISP black level for the sweep by what the top gain's sky needs (lift_counts),
+    and check that the picture rose with it. Returns the counts lowered (0: nothing changed; the
+    black level is then as found)."""
+    tag = {"cam": station.id, "role": "lift_probe"}
+    p = _measure(ip, top, ispd, exp_us, frames, settle_s, plat, prod_ispd=ispd, tag=tag)
+    if p is None:
+        return 0
+    n = lift_counts(p["mean_lin"], p["std_lin"], p.get("ispdgain") or ispd, base)
+    _trace({"cam": station.id, "ip": ip, "ev": "lift_probe", "mean": p["mean_lin"], "std": p["std_lin"],
+            "production": base, "mode": mode, "counts": n})
+    if not n:
+        return 0
+    _blc_drop[ip] = (base, mode, n)            # from here sweep_camera's `finally` puts the black back
+    send_live(ip, "blacklevel %d" % (base - n))
+    time.sleep(settle_s)
+    q = parse_noise(send(ip, "noise_stats %d" % frames, timeout=frames / 5.0 + 20))
+    want = n * (p.get("ispdgain") or ispd) / 1024.0
+    rose = (q["mean_lin"] - p["mean_lin"]) if q else None
+    _trace({"cam": station.id, "ip": ip, "ev": "lift", "lowered_to": base - n, "want": want, "rose": rose})
+    if rose is None or not (0.5 * want <= rose <= 1.5 * want):
+        # the camera did not follow: measure as before, at the production black
+        _blc_drop.pop(ip)
+        send_live(ip, "blacklevel %d" % base)
+        if mode == "AUTO":
+            send_live(ip, "blacklevel auto")
+        return 0
+    return n
 
 
 def sweep_camera(station, exp_us, ispd=None, steps=STEPS, frames=25,
@@ -548,16 +639,21 @@ def sweep_camera(station, exp_us, ispd=None, steps=STEPS, frames=25,
     out["platform"] = plat
     out["ob_ref"] = False
     try:
-        if USE_OB:
-            probe = parse_noise(send(ip, "noise_stats 2", timeout=10))
-            m = re.search(r"OpType=(\w+) levels=\[(\d+),", send(ip, "blacklevel", timeout=10) or "")
-            if probe and probe.get("ob_ref") and m:
-                base, mode = int(m.group(2)), m.group(1)
+        probe = parse_noise(send(ip, "noise_stats 2", timeout=10)) if USE_OB else None
+        m = re.search(r"OpType=(\w+) levels=\[(\d+),", send(ip, "blacklevel", timeout=10) or "")
+        if m:
+            base, mode = int(m.group(2)), m.group(1)
+            if probe and probe.get("ob_ref"):
                 send_live(ip, "blacklevel %d" % (base - OB_BLC_DROP))
-                _blc_drop[ip] = (base, mode)
+                _blc_drop[ip] = (base, mode, OB_BLC_DROP)
                 out["ob_ref"] = True
+                out["lift_counts"] = OB_BLC_DROP
                 _trace({"cam": station.id, "ip": ip, "ev": "ob_black", "production": base, "mode": mode,
                         "lowered_to": base - OB_BLC_DROP})
+            else:
+                # no optical-black rows: the black is lowered only as far as this sky needs
+                out["lift_counts"] = _sweep_lift(station, ip, base, mode, max(steps), ispd, exp_us,
+                                                 frames, settle_s, plat)
         # the drift reference at a quiet gain, before the sweep (compared with its re-measure after)
         ref0 = None
         for attempt in range(1 + STEP_RETRIES):
@@ -602,7 +698,7 @@ def sweep_camera(station, exp_us, ispd=None, steps=STEPS, frames=25,
         out["ok"] = True
     finally:
         if ip in _blc_drop:                    # the production black level, exactly as found
-            base, mode = _blc_drop.pop(ip)
+            base, mode, _n = _blc_drop.pop(ip)
             send_live(ip, "blacklevel %d" % base)
             if mode == "AUTO":
                 send_live(ip, "blacklevel auto")
@@ -730,6 +826,8 @@ def _calibrate_pod(pod, tol, frames, drift_max, force, on_row):
                     c["reason"] = ("sky changed %.0f%% during the sweep -- rerun" % (100 * c["drift"])
                                    if c["drift"] is not None else "stability re-measure failed")
                 else:
+                    c["ok"], c["reason"] = measurable(c["rows"])
+                if c["ok"]:
                     c["sky_e"] = sky_electrons(c["rows"])
                     excess_electrons(c["rows"], c["sky_e"])
                     c["chosen"] = choose(c["rows"], tol)
@@ -777,17 +875,18 @@ def format_table(res):
                "decode code^2 (old image)" if decs == {None} else
                "decode " + "/".join(sorted(str(d or "code^2") for d in decs)))
         se = c.get("sky_e") or top.get("sky_e")
-        L.append("  %-8s  %s  sky %s  drift %s  %s" % (
+        L.append("  %-8s  %s  sky %s  drift %s  %s%s" % (
             sid, ("-> %.2fx" % (c["chosen"] / 1024.0)) if c.get("ok") else "INVALID: " + c.get("reason", ""),
             ("%.1f e-/px/frame" % se) if se else "?",
-            ("%.1f%%" % (100 * c["drift"])) if c.get("drift") is not None else "?", dec))
+            ("%.1f%%" % (100 * c["drift"])) if c.get("drift") is not None else "?", dec,
+            ("  black lowered %d for the sweep" % c["lift_counts"]) if c.get("lift_counts") else ""))
         for r in sorted(c["rows"], key=lambda r: -r["again_set"]):
             x = r.get("excess_e")
             L.append("      again %6.2fx  bg %7.1f  noise %6.2f (%4.2f code)  response %7.2f  nef %.4f %+6.1f%%  excess %s  headroom %6.1fx  clip %.3f%%%s%s" % (
-                r["again_set"] / 1024.0, r["mean_lin"], r["std_lin"], r.get("std_code", float("nan")),
+                r["again_set"] / 1024.0, r.get("mean_lin_raw", r["mean_lin"]), r["std_lin"], r.get("std_code", float("nan")),
                 r.get("resp", float("nan")), r["nef"], 100 * (r["nef"] / ref_nef - 1),
                 ("%4.2f e-" % x) if x is not None else "   --  ",
-                4095.0 / max(r["mean_lin"], 1e-6), r.get("clip_pct", 0),
+                4095.0 / max(r.get("mean_lin_raw", r["mean_lin"]), 1e-6), r.get("clip_pct", 0),
                 ("  (%d tries)" % r["attempts"]) if r.get("attempts", 1) > 1 else "",
                 ("  " + r["why"]) if r.get("why") else ("  <- chosen" if r["again_set"] == pick else "")))
     for plat, d in sorted((res.get("pooled") or {}).items()):
@@ -798,7 +897,8 @@ def format_table(res):
     if res.get("trace"):
         L.append("  trace: %s" % res["trace"])
     L.append("PROPOSED pod night analog gain: %s" % (
-        ("%d (%.2fx)" % (res["pod_again"], res["pod_again"] / 1024.0)) if res["pod_again"] else "none (no valid camera)"))
+        ("%d (%.2fx)" % (res["pod_again"], res["pod_again"] / 1024.0)) if res["pod_again"]
+        else "none (no camera whose gains could be compared: the night gain stays as it is)"))
     # ISP gain: what each camera needs for quantization alone, and with the sky kept out of the
     # gamma table's straight segment (only a hedge for RMS's code^2 decode -- AVOID_TOE)
     fmt = lambda i: "%4d (%.2fx) sky code %5.1f  noise %4.2f code  keeps %3.0f%% headroom%s" % (
