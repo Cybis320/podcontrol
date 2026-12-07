@@ -952,16 +952,75 @@ def update_settings(path, again, ispd):
     return bak, n
 
 
-def apply(pod, res):
-    """Set the proposed gain on every camera (saved, as RMS would) and in each
-    station's settings file; log the calibration. Returns a list of notes."""
+def swept_gains(res):
+    """The analog gains (x1024) the run swept, highest first: the only ones that can be applied."""
+    g = {r["again_set"] for c in res["cameras"].values() for r in c.get("rows", [])}
+    return sorted(g or STEPS, reverse=True)
+
+
+def ispd_for(res, again):
+    """The pod's ISP gain for an analog gain other than the proposed one: the same rule as the
+    proposal's (calibrate_pod), on each camera's row at that gain. "restore" when every camera
+    is served by its own floor, or when no camera measured the gain."""
+    recs = []
+    for c in res["cameras"].values():
+        row = next((r for r in c.get("rows", []) if r["again_set"] == again), None)
+        if row is not None:
+            fl = c.get("isp_floor") or ISPD_FULL_SCALE
+            recs.append((recommend_ispd(row, fl, c.get("platform"), avoid_toe=AVOID_TOE)["ispd"], fl))
+    if not recs or all(i <= fl for i, fl in recs):
+        return "restore"
+    return max(i for i, _ in recs)
+
+
+def gain_cost(res, again):
+    """One line on what an analog gain costs, from this run's table: its noise against each valid
+    camera's best step, the worst camera named. A gain the run could not measure says so."""
+    worst, unmeasured, why = None, 0, ""
+    for sid, c in sorted(res["cameras"].items()):
+        row = next((r for r in c.get("rows", []) if r["again_set"] == again), None)
+        best = best_nef(c["rows"]) if (c.get("ok") and c.get("rows")) else None
+        if row is None or best is None or not row.get("eligible", True):
+            unmeasured += 1
+            why = why or (row or {}).get("why") or c.get("reason") or "not swept"
+            continue
+        d = row["nef"] / best - 1.0
+        if worst is None or d > worst[0]:
+            worst = (d, sid)
+    name = "%.2fx" % (again / 1024.0)
+    if worst is None:
+        return "%s: not measured in this run (%s)" % (name, why)
+    return "%s: %+.0f%% noise against the best step (worst camera, %s)%s" % (
+        name, 100 * worst[0], worst[1],
+        ("; not measured on %d camera(s)" % unmeasured) if unmeasured else "")
+
+
+def apply(pod, res, again=None):
+    """Set the night gain on every camera (saved, as RMS would) and in each station's settings
+    file; log the calibration. Returns a list of notes.
+
+    again: [int] an analog gain (x1024) chosen in place of the proposed one. It must be one of
+        the gains the run swept; its ISP gain follows by the proposal's own rule (ispd_for) and
+        the log records it as an override, with the proposal."""
     # ISP gain: calibrate_pod's proposal -- "restore" (each camera's own black-level floor,
     # 1088 / 1087 / 1077 by pedestal) unless the night sky needs more for quantization (or, while
     # AVOID_TOE, to stay out of the gamma table's straight segment); then that number.
     a, i, e = res["pod_again"], res.get("pod_ispd") or "restore", res["exp_us"]
+    override = None
+    if again and again != a:
+        if again not in swept_gains(res):
+            raise RuntimeError("%s is not a gain this run swept (%s)" % (
+                again, ", ".join(str(g) for g in swept_gains(res))))
+        override = {"again": again, "ispd": ispd_for(res, again), "proposed_again": a,
+                    "proposed_ispd": res.get("pod_ispd"), "cost": gain_cost(res, again)}
+        a, i = override["again"], override["ispd"]
     if not a:
         raise RuntimeError("nothing to apply")
     notes = []
+    if override:
+        notes.append("OVERRIDE of the proposal (%s): %s" % (
+            ("%.2fx" % (override["proposed_again"] / 1024.0)) if override["proposed_again"] else "none",
+            override["cost"]))
     for s in pod.stations:
         r = send(s.ip, "manual -a %d -i %s -e %d" % (a, i, e), timeout=10)
         notes.append("%s: %s" % (s.id, "set" if r and "ERROR" not in r else "FAILED (%s)" % (r or "no answer")))
@@ -970,7 +1029,8 @@ def apply(pod, res):
         notes.append("%s: %d manual line(s) -> -a %d -i %s (backup %s)" % (path, n, a, i, os.path.basename(bak)))
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a") as f:
-        f.write(json.dumps({"applied": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **res}) + "\n")
+        f.write(json.dumps({"applied": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "applied_again": a, "applied_ispd": i, "override": override, **res}) + "\n")
     return notes
 
 
@@ -984,6 +1044,8 @@ if __name__ == "__main__":
     ap.add_argument("--only", help="comma-separated camera IPs to include (default: the whole pod)")
     ap.add_argument("--force", action="store_true", help="skip the sun-altitude guard (testing)")
     ap.add_argument("--apply", action="store_true", help="set the cameras and the settings JSON")
+    ap.add_argument("--override", type=int, metavar="AGAIN",
+                    help="with --apply: this analog gain (x1024, one of the swept steps) in place of the proposal")
     ap.add_argument("--no-ob", action="store_true",
                     help="ignore the optical-black reference even where the camera provides it (control runs)")
     args = ap.parse_args()
@@ -998,6 +1060,8 @@ if __name__ == "__main__":
                         on_row=lambda st, r: print("  %s again %.2fx  nef %.3f  sky %.2f" % (
                             st.id, r["again_set"] / 1024.0, r["nef"], r["sky"]), flush=True))
     print(format_table(res))
+    if args.override:
+        print("  " + gain_cost(res, args.override))
     if args.apply:
-        for n in apply(pod, res):
+        for n in apply(pod, res, again=args.override):
             print("  " + n)

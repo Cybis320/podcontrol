@@ -42,9 +42,10 @@ class Cam:
         if m:
             self.black = int(m.group(1))
             return "ok"
-        m = re.match(r"manual -a (\d+) -i (\d+) -e (\d+)", cmd)
+        m = re.match(r"manual -a (\d+) -i (\d+|restore) -e (\d+)", cmd)
         if m:
-            self.again, self.ispd, self.exp = (int(v) for v in m.groups())
+            self.again, self.exp = int(m.group(1)), int(m.group(3))
+            self.ispd = 1088 if m.group(2) == "restore" else int(m.group(2))
             return "ok"
         if cmd.startswith("noise_stats"):
             g = self.again/22924.0
@@ -139,3 +140,45 @@ def test_measurable_needs_two_steps_and_a_top_gain():
     for ok in ({5793}, {5793, 4096}, set()):                 # the 2026-12-07 run: USL00L/M, USL00P/Q, USL00K
         good, why = nc.measurable(rows(ok))
         assert not good and why.startswith("sky too close to black to measure")
+
+
+def test_another_swept_gain_can_be_applied_in_place_of_the_proposal(pod, monkeypatch, tmp_path):
+    a, b = Cam(), Cam(sky=1.0, resp22=5.5)
+    p = pod(A=a, B=b)
+    res = nc.calibrate_pod(p, force=True)
+    monkeypatch.setattr(nc, "LOG", str(tmp_path/"nightcal.jsonl"))
+    assert res["pod_again"] == 22924
+
+    # what the pick costs, from the run's own table
+    assert nc.gain_cost(res, 22924).startswith("22.39x: +0% noise")
+    assert "8.00x: +" in nc.gain_cost(res, 8192) and "worst camera, B" in nc.gain_cost(res, 8192)
+    assert "not measured in this run (quantized" in nc.gain_cost(res, 4096)
+
+    with pytest.raises(RuntimeError):
+        nc.apply(p, res, again=12000)                        # not a swept step
+
+    notes = nc.apply(p, res, again=8192)
+    assert notes[0].startswith("OVERRIDE of the proposal (22.39x): 8.00x: +")
+    assert a.again == b.again == 8192
+    import json
+    rec = json.loads(open(nc.LOG).read().splitlines()[-1])
+    assert rec["applied_again"] == 8192 and rec["override"]["proposed_again"] == 22924
+    assert rec["applied_ispd"] == nc.ispd_for(res, 8192)
+
+    # the proposal itself is not an override
+    nc.apply(p, res)
+    rec = json.loads(open(nc.LOG).read().splitlines()[-1])
+    assert rec["applied_again"] == 22924 and rec["override"] is None
+
+
+def test_a_gain_can_be_set_by_hand_when_nothing_is_proposed(pod, monkeypatch, tmp_path):
+    a = Cam(takes_black=False)
+    p = pod(A=a)
+    res = nc.calibrate_pod(p, force=True)
+    monkeypatch.setattr(nc, "LOG", str(tmp_path/"nightcal.jsonl"))
+    assert res["pod_again"] is None
+    with pytest.raises(RuntimeError):
+        nc.apply(p, res)
+    assert "not measured in this run" in nc.gain_cost(res, 16384)
+    notes = nc.apply(p, res, again=16384)
+    assert notes[0].startswith("OVERRIDE of the proposal (none)") and a.again == 16384

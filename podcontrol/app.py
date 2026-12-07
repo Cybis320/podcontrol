@@ -2248,7 +2248,9 @@ class App(tk.Tk):
             ab.config(state="disabled"); cb.config(state="disabled")
             def work():
                 try:
-                    notes = nightcal.apply(self.pod, res)
+                    a = pick_gain()
+                    i = res.get("pod_ispd") if a == res["pod_again"] else nightcal.ispd_for(res, a)
+                    notes = nightcal.apply(self.pod, res, again=a)
                     # Shared AE latches onto RMS's night line at dusk: reload it from
                     # the file just rewritten, or its next latch re-pins the old gains
                     # Shared AE latches onto RMS's night line: reload it from the file
@@ -2257,17 +2259,44 @@ class App(tk.Tk):
                     configure_from_pod(self.ae, self.pod)
                     if getattr(self.ae, "latched", False):
                         self.ae.li = self.ae.target = self.ae._max_li()
-                    msg = "Applied %.2fx analog, ISP 1.0625x.\n\n%s" % (res["pod_again"] / 1024.0, "\n".join(notes))
+                    msg = "Applied %.2fx analog, ISP %s.\n\n%s" % (
+                        a / 1024.0, ("%.4fx" % (i / 1024.0)) if isinstance(i, int) else "each camera's floor",
+                        "\n".join(notes))
                     self.after(0, lambda: (messagebox.showinfo("Night gain calibration", msg, parent=w), close()))
                 except Exception as e:
                     self.after(0, lambda: (messagebox.showerror("Night gain calibration", "Apply failed:\n\n%s" % e, parent=w), close()))
             threading.Thread(target=work, daemon=True).start()
 
-        ab = tk.Button(row, text=("Apply %.2fx to all %d cameras + settings JSON" % (res["pod_again"] / 1024.0, n_all))
-                       if res["pod_again"] else "Nothing to apply", command=do_apply,
-                       state="normal" if res["pod_again"] else "disabled")
+        # The gain to apply: the proposal, or another of the swept steps picked in its place (an
+        # override, logged as one). With no proposal nothing is picked until the operator picks.
+        gains = nightcal.swept_gains(res)
+        names = ["%.2fx" % (g / 1024.0) for g in gains]
+        sel = tk.StringVar(value=("%.2fx" % (res["pod_again"] / 1024.0)) if res["pod_again"] else "")
+
+        def pick_gain():
+            return gains[names.index(sel.get())] if sel.get() in names else None
+
+        def on_pick(*_):
+            a = pick_gain()
+            if a is None:
+                ab.config(text="Nothing to apply: pick a gain", state="disabled")
+                cost.config(text="No proposal. Pick a gain to set one by hand.", fg="#f0a830")
+                return
+            over = a != res["pod_again"]
+            ab.config(text="Apply %.2fx to all %d cameras + settings JSON%s" % (
+                a / 1024.0, n_all, "  (override)" if over else ""), state="normal")
+            cost.config(text=("Override. " if over else "Proposed. ") + nightcal.gain_cost(res, a),
+                        fg="#f0a830" if over else "#c8bfa8")
+
+        tk.Label(row, text="Gain:", bg=BG, fg="#c8bfa8").pack(side="left")
+        tk.OptionMenu(row, sel, *names).pack(side="left", padx=(4, 8))
+        ab = tk.Button(row, text="", command=do_apply)
         ab.pack(side="left")
         cb = tk.Button(row, text="Cancel", command=close); cb.pack(side="left", padx=6)
+        cost = tk.Label(w, text="", bg=BG, anchor="w", justify="left")
+        cost.pack(fill="x", padx=8, pady=(0, 8))
+        sel.trace_add("write", on_pick)
+        on_pick()
 
     def _close(self):
         self.running = False
