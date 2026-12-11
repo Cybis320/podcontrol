@@ -220,6 +220,13 @@ def _wb_ints_from_reply(text):
     return (int(round(r * 256)), int(round(gr * 256)), int(round(b * 256)))
 
 
+def _exposure_refused(reply):
+    """True when a camera did not take the exposure we sent: no reply at all
+    (offline, or its control server away while the encoder restarts) or a reply
+    carrying ERROR, which every refusal does on both platforms."""
+    return reply is None or "ERROR" in reply
+
+
 class SharedAE:
     def __init__(self, pod, cfg=None):
         self.pod = pod
@@ -240,6 +247,7 @@ class SharedAE:
         self._wb_target = None               # x256 triple every camera must hold
         self._wb_force = False               # a camera missed it: push again next cycle
         self.wb_unconfirmed = []             # cameras that did not echo the WB we sent
+        self.exp_unconfirmed = []            # cameras that did not take the exposure we sent
         self.latched = False                 # night: pinned at the night line, silent
         self.sun_alt = None                  # deg, updated by update_sun()
         self.sun_rising = None
@@ -687,6 +695,7 @@ class SharedAE:
                          "to_go": 0.0, "exp_us": exp, "analog_x": analog, "boost_x": boost,
                          "total_gain_x": analog * boost, "driver": None, "driver_why": None,
                          "needs": {}, "changed": self._applied_li is None, "state": self.state,
+                         "exp_unconfirmed": list(self.exp_unconfirmed),
                          # the other branch always reports it; omitting it here made
                          # every consumer carry its own default
                          "wb_scale": self.wb_scale_for(self.li)}
@@ -798,6 +807,7 @@ class SharedAE:
                      "state": self.state, "ramp": ramp, "wb_scale": self.wb_scale_for(self.li),
                      "fast": fast, "startup": self.startup, "ff": ff,
                      "wb_unconfirmed": list(self.wb_unconfirmed),
+                     "exp_unconfirmed": list(self.exp_unconfirmed),
                      "changed": abs(self.li - prev) > 1e-6 or self._applied_li is None or just_latched}
         return self.last
 
@@ -873,6 +883,14 @@ class SharedAE:
         for d in poll.values():
             if d.get("online") and (d.get("optype") or "").upper() == "AUTO":
                 return True
+        # A camera that did not take the last push and answers again: push again.
+        # The value test below only sees a difference above `tol`, so a camera
+        # that missed one small step (its control server was restarting with the
+        # encoder, or it refused) sat one step off the pod until the target next
+        # moved. One that is still offline is left alone until it is back.
+        for sid in self.exp_unconfirmed:
+            if (poll.get(sid) or {}).get("online"):
+                return True
         if self.latched:
             return False
         exp, analog, boost = self._li_to_exp_gain(self._applied_li)
@@ -913,6 +931,12 @@ class SharedAE:
         # (sensor DGain went 1.0x..3.4x across the pod at the same -a/-e)
         kw = {"again": analog, "dgain": 1024, "ispdgain": boost, "exp_us": exp}
         r = self.pod.manual_all(timeout=timeout, **kw)
+        # CONFIRM EVERY CAMERA, as the WB push below does. The exposure used to
+        # count as applied the moment the broadcast returned; a camera that was
+        # away or refused kept its old exposure and nothing sent it again.
+        # repin_needed() repeats the push once such a camera answers.
+        self.exp_unconfirmed = sorted(sid for sid, rep_ in r.items() if _exposure_refused(rep_)) \
+            if isinstance(r, dict) else []
         ws = self.wb_scale_for(self.li)
         if self._rms_owns_wb():
             # Below RMS's night switch the WB is RMS's (`wb unity`), never ours.

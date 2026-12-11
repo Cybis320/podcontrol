@@ -1211,6 +1211,8 @@ class App(tk.Tk):
                 note = ""
                 if (info or {}).get("wb_unconfirmed"):
                     note = "  [WB not confirmed on %s -- retrying]" % ",".join((info or {})["wb_unconfirmed"])
+                if (info or {}).get("exp_unconfirmed"):
+                    note += "  [exposure not confirmed on %s -- retrying]" % ",".join((info or {})["exp_unconfirmed"])
                 if self._colour_note and time.time() - self._colour_note_t < 90:
                     note = "  [%s]" % self._colour_note
                 elif self.colour_hold.get() and self._colour_quiet():
